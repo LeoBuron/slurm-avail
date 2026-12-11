@@ -49,6 +49,8 @@ class ClusterConfig:
     filesystems: list[str] = field(default_factory=list)
     slurm_bin_path: str = ""
     exclude_partitions: list[str] = field(default_factory=list)
+    schedule_feed: str = ""
+    schedule_feed_max_age_seconds: int = 1800
 
 
 @dataclass
@@ -191,6 +193,21 @@ def validate_config(config: AppConfig) -> None:
             )
         )
         cluster.slurm_bin_path = cluster.slurm_bin_path.strip()
+        cluster.schedule_feed = cluster.schedule_feed.strip()
+        if cluster.schedule_feed and not cluster.schedule_feed.startswith("/"):
+            raise ValueError(
+                f"{cluster.name}: schedule_feed must be an absolute path"
+            )
+        if not isinstance(cluster.schedule_feed_max_age_seconds, int) or isinstance(
+            cluster.schedule_feed_max_age_seconds, bool
+        ):
+            raise ValueError(
+                f"{cluster.name}: schedule_feed_max_age_seconds must be an integer"
+            )
+        if cluster.schedule_feed_max_age_seconds < 0:
+            raise ValueError(
+                f"{cluster.name}: schedule_feed_max_age_seconds cannot be negative"
+            )
         if cluster.user is not None:
             cluster.user = cluster.user.strip() or None
 
@@ -295,6 +312,10 @@ def app_config_from_dict(data: object) -> AppConfig:
         remote_shell = raw_cluster.get("remote_shell", "direct")
         hidden = raw_cluster.get("hidden", False)
         slurm_bin_path = raw_cluster.get("slurm_bin_path", "")
+        schedule_feed = raw_cluster.get("schedule_feed", "")
+        schedule_feed_max_age = raw_cluster.get(
+            "schedule_feed_max_age_seconds", 1800
+        )
         if not all(
             isinstance(value, str)
             for value in (
@@ -303,11 +324,18 @@ def app_config_from_dict(data: object) -> AppConfig:
                 focus,
                 remote_shell,
                 slurm_bin_path,
+                schedule_feed,
             )
         ):
             raise ValueError(
                 f"clusters[{index}] mode, authentication, focus, remote_shell, "
-                "and slurm_bin_path must be strings"
+                "slurm_bin_path, and schedule_feed must be strings"
+            )
+        if not isinstance(schedule_feed_max_age, int) or isinstance(
+            schedule_feed_max_age, bool
+        ):
+            raise ValueError(
+                f"clusters[{index}].schedule_feed_max_age_seconds must be an integer"
             )
         if not isinstance(hidden, bool):
             raise ValueError(f"clusters[{index}].hidden must be true or false")
@@ -329,6 +357,8 @@ def app_config_from_dict(data: object) -> AppConfig:
                     f"clusters[{index}].filesystems",
                 ),
                 slurm_bin_path=slurm_bin_path,
+                schedule_feed=schedule_feed,
+                schedule_feed_max_age_seconds=schedule_feed_max_age,
                 exclude_partitions=string_list(
                     raw_cluster.get("exclude_partitions", []),
                     f"clusters[{index}].exclude_partitions",
@@ -387,6 +417,10 @@ def save_config(config: AppConfig, path: Path) -> None:
                     + "]",
                     "slurm_bin_path = "
                     + json.dumps(cluster.slurm_bin_path, ensure_ascii=False),
+                    "schedule_feed = "
+                    + json.dumps(cluster.schedule_feed, ensure_ascii=False),
+                    "schedule_feed_max_age_seconds = "
+                    + str(cluster.schedule_feed_max_age_seconds),
                     "exclude_partitions = ["
                     + ", ".join(
                         json.dumps(partition, ensure_ascii=False)

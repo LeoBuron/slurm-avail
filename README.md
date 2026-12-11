@@ -371,6 +371,29 @@ The password never enters the TOML file, Python process, command arguments, or
 application output. Each dashboard process uses its own private control-socket
 directory. The dashboard leaves normal OpenSSH host-key verification enabled.
 
+### Anonymous scheduler feed (Forecast)
+
+On clusters whose `PrivateData` configuration hides other users' jobs,
+the Forecast view can instead read a shared, anonymized occupancy feed:
+
+```toml
+[[clusters]]
+schedule_feed = "/shared/soft/slurm-avail/forecast-feed"
+schedule_feed_max_age_seconds = 1800
+```
+
+When the file exists and is fresh, reservations and running-job
+occupancy come from it instead of `scontrol` and `squeue`, so the
+timeline shows all jobs without attributing them to users. Your own
+rows are still collected live and highlighted as usual. If the file is
+missing, unreadable, or older than `schedule_feed_max_age_seconds`, the
+dashboard falls back to its own unprivileged queries. Set
+`schedule_feed_max_age_seconds = 0` to skip the age check. The feed is
+produced by the operator-side exporter in
+[contrib/forecast-feed](contrib/forecast-feed/README.md), which runs
+the privileged queries once per interval and publishes them with all
+user names, job IDs, and account data removed.
+
 A different configuration file can be selected with:
 
 ```console

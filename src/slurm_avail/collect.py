@@ -141,16 +141,43 @@ else
     printf '__ERROR__|%s\n' "$(printf '%s\n' "$priority_config" | sed -n '1p')"
 fi
 """
-SCHEDULE_COMMAND = rf"""
-printf '__SCHEDULE__\n'
-printf '__TIMEZONE__|'
+def schedule_command(cluster_config: ClusterConfig) -> str:
+    """Build the schedule collection script, optionally from a shared feed.
+
+    When ``schedule_feed`` points at a readable, fresh enough file, the
+    reservations and running-job sections are read from it instead of
+    querying Slurm directly. The feed carries no user names, so the
+    dashboard restores the current user's own rows from the live per-user
+    query while parsing.
+    """
+    live_block = rf"""printf '__TIMEZONE__|'
 date +%z
 printf '__RESERVATIONS__\n'
 scontrol show reservations -o
 printf '__RUNNING_JOBS__\n'
 squeue -a -t R -h -O '{SQUEUE_FORMAT}'
-{JOB_DATA_COMMAND}
 """
+    if cluster_config.schedule_feed:
+        feed_path = shlex.quote(cluster_config.schedule_feed)
+        max_age = max(0, cluster_config.schedule_feed_max_age_seconds)
+        if max_age > 0:
+            minutes = max(1, max_age // 60)
+            condition = (
+                f"[ -r {feed_path} ] && "
+                f"find {feed_path} -mmin -{minutes} 2>/dev/null | grep -q ."
+            )
+        else:
+            condition = f"[ -r {feed_path} ]"
+        feed_block = rf"""if {condition}; then
+    cat {feed_path} && printf '\n'
+else
+{live_block}fi
+"""
+    else:
+        feed_block = live_block
+    header = r"""printf '__SCHEDULE__\n'
+"""
+    return header + feed_block + JOB_DATA_COMMAND
 JOBS_COMMAND = f"""
 printf '__JOBS__\n'
 printf '__TIMEZONE__|'
@@ -615,9 +642,63 @@ def reservation_includes_user(users: str, current_user: str) -> bool:
     )
 
 
+def merge_feed_running_jobs(
+    feed_rows: list[RunningInterval],
+    jobs: list[UserJob],
+) -> list[RunningInterval]:
+    """Restore the current user's own rows into an anonymized feed.
+
+    The feed carries no user names, so rows for the current user's running
+    jobs are rebuilt from the live per-user query. Matching anonymous rows
+    are dropped so the same job is not counted twice.
+    """
+    own_rows: list[RunningInterval] = []
+    for job in jobs:
+        if not job.is_running:
+            continue
+        if job.end is None or job.node_count <= 0 or not job.scheduled_nodes:
+            continue
+        gpu_per_node = parse_gpu_count(job.tres_per_node)
+        if not gpu_per_node:
+            gpu_per_node = math.ceil(
+                parse_gpu_count(job.allocated_tres) / job.node_count
+            )
+        own_rows.append(
+            RunningInterval(
+                job_id=job.job_id,
+                end=job.end,
+                nodes=job.scheduled_nodes,
+                gpu_per_node=gpu_per_node,
+                cpu_per_node=math.ceil(job.cpu_count / job.node_count),
+                mem_per_node=math.ceil(
+                    parse_memory_mb(job.allocated_tres) / job.node_count
+                ),
+                mine=True,
+            )
+        )
+    own_signatures = {
+        (row.end, row.nodes, row.cpu_per_node, row.gpu_per_node, row.mem_per_node)
+        for row in own_rows
+    }
+    anonymous_rows = [
+        row
+        for row in feed_rows
+        if (
+            row.end,
+            row.nodes,
+            row.cpu_per_node,
+            row.gpu_per_node,
+            row.mem_per_node,
+        )
+        not in own_signatures
+    ]
+    return own_rows + anonymous_rows
+
+
 def parse_schedule(
     output: str,
     current_user: str,
+    running_from_feed: bool = False,
 ) -> SchedulerData:
     timezone_line, reservation_marker, rest = output.partition("\n__RESERVATIONS__\n")
     if not reservation_marker or not timezone_line.startswith("__TIMEZONE__|"):
@@ -770,6 +851,9 @@ def parse_schedule(
                 submit=parse_slurm_time(submit_text, utc_offset),
             )
         )
+
+    if running_from_feed:
+        running_jobs = merge_feed_running_jobs(running_jobs, jobs)
 
     priority_error: str | None = None
     priority_by_job: dict[str, PriorityFactors] = {}
@@ -1164,7 +1248,7 @@ def data_command(
             )
         )
     if include_schedule:
-        parts.append(SCHEDULE_COMMAND)
+        parts.append(schedule_command(cluster_config))
     elif include_jobs:
         parts.append(JOBS_COMMAND)
     if include_history:
@@ -1327,7 +1411,11 @@ def fetch_from_endpoint(
         raise DataCollectionError("remote user missing")
     scheduler_data = SchedulerData()
     if include_schedule:
-        scheduler_data = parse_schedule(schedule_output, current_user)
+        scheduler_data = parse_schedule(
+            schedule_output,
+            current_user,
+            running_from_feed=bool(cluster_config.schedule_feed),
+        )
     elif include_jobs:
         scheduler_data = parse_jobs(jobs_output, current_user)
     if include_history:
