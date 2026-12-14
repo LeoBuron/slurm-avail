@@ -14,3 +14,6 @@ config.toml
 .env.*
 *.key
 *.pem
+
+# IDE files
+.idea/
